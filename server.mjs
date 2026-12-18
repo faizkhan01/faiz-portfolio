@@ -260,9 +260,18 @@ async function streamDynamicPortfolioAnswer(messages, response, groqRequestOptio
             delta,
           });
         });
+
+        if (!hasContent) {
+          const error = new Error('AI provider returned an empty stream');
+          error.emptyStream = true;
+          throw error;
+        }
       },
       {
-        shouldRetry: (error) => !hasContent && isRetryableGroqError(error),
+        // Nothing was written yet, so an empty stream can safely be retried
+        // once; repeated empties mean the model really has nothing to say.
+        shouldRetry: (error, attempt) =>
+          !hasContent && (isRetryableGroqError(error) || (error.emptyStream && attempt === 1)),
       },
     );
 
@@ -413,6 +422,7 @@ async function callGroq(messages, groqRequestOptions) {
       messages,
       temperature: groqRequestOptions.provider === 'groq-web-search' ? 0 : 0.2,
       max_tokens: groqRequestOptions.maxTokens,
+      ...reasoningOptionsFor(groqRequestOptions.model),
       stream: false,
     }),
   }, groqRequestOptions.timeoutMs);
@@ -551,6 +561,7 @@ async function streamGroq(messages, groqRequestOptions, onDelta, onSource) {
       messages,
       temperature: groqRequestOptions.provider === 'groq-web-search' ? 0 : 0.2,
       max_tokens: groqRequestOptions.maxTokens,
+      ...reasoningOptionsFor(groqRequestOptions.model),
       stream: true,
     }),
   }, groqRequestOptions.timeoutMs);
@@ -585,6 +596,15 @@ async function streamGroq(messages, groqRequestOptions, onDelta, onSource) {
   if (buffer) processGroqStreamEvent(buffer, onDelta, onSource);
 }
 
+// openai/gpt-oss-* are reasoning models: their hidden reasoning tokens count
+// against max_tokens. With the default (medium) effort a tricky question can
+// spend the whole 550-token budget thinking and return no answer text at all,
+// which surfaced as "AI provider returned an empty stream". Low effort keeps
+// the reasoning short; other models don't accept the parameter.
+function reasoningOptionsFor(model) {
+  return /gpt-oss/i.test(String(model || '')) ? { reasoning_effort: 'low' } : {};
+}
+
 async function retryGroqRequest(operation, options = {}) {
   const shouldRetry = options.shouldRetry || isRetryableGroqError;
   let lastError;
@@ -594,7 +614,7 @@ async function retryGroqRequest(operation, options = {}) {
       return await operation(attempt + 1);
     } catch (error) {
       lastError = error;
-      if (attempt >= groqRetryDelays.length || !shouldRetry(error)) break;
+      if (attempt >= groqRetryDelays.length || !shouldRetry(error, attempt + 1)) break;
 
       console.warn(`[groq-retry] attempt ${attempt + 1} failed: ${error.message}`);
       await wait(groqRetryDelays[attempt]);
@@ -1065,7 +1085,10 @@ function removeUnverifiedSourceHints(answer) {
 }
 
 function getGroqRequestOptions(question) {
-  const needsWebSearch = !isPortfolioQuestion(question) && shouldUseWebSearch(question);
+  // Tech names like Node.js or NestJS appear in the CV, but "latest Node.js
+  // version" is a question about the world, not about Faizur. Only an
+  // explicit reference to him keeps a time-sensitive question on the CV path.
+  const needsWebSearch = shouldUseWebSearch(question) && !isAboutCandidate(question);
   const isSportsQuestion = needsWebSearch && isSportsCurrentQuestion(question);
   return {
     model: needsWebSearch ? groqWebSearchModel : groqModel,
@@ -1163,28 +1186,28 @@ function addDays(isoDate, offset) {
   return date.toISOString().slice(0, 10);
 }
 
-function isPortfolioQuestion(question) {
+// True when the question is about the candidate himself (name, he/his,
+// resume, role fit, his employer). Generic tech names are deliberately not
+// here: they say what a question is about, not who.
+function isAboutCandidate(question) {
   const normalizedQuestion = normalizeQuestion(question);
-  const portfolioPatterns = [
+  const candidatePatterns = [
     /\bfaiz\b/,
     /\bfaizur\b/,
     /\bmd faizur\b/,
     /\brahman khan\b/,
-    /\bhis\b.*\b(role|fit|experience|skill|work|resume|cv|contact|education|project|portfolio)\b/,
+    /\b(he|him|his|himself)\b/,
+    /\byour (experience|skills?|resume|cv|role|work|projects?)\b/,
     /\bresume\b/,
     /\bcv\b/,
     /\bportfolio\b/,
     /\brole fit\b/,
     /\bgood fit\b/,
     /\bsenior software engineer role\b/,
-    /\bsenior backend\b/,
-    /\bnestjs\b/,
-    /\bnode\.?js\b/,
-    /\bbackend\b/,
     /\bchromatics ai\b/,
   ];
 
-  return portfolioPatterns.some((pattern) => pattern.test(normalizedQuestion));
+  return candidatePatterns.some((pattern) => pattern.test(normalizedQuestion));
 }
 
 function shouldUseWebSearch(question) {
