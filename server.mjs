@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const publicDir = join(__dirname, 'public');
@@ -144,7 +144,13 @@ const server = createServer(async (request, response) => {
   }
 });
 
-server.listen(port, () => {
+// Local dev / any long-running host: `node server.mjs` starts the HTTP server.
+// On Vercel, api/chat.js imports handleChat and public/ is served as static
+// files, so the server must not listen when this module is only imported.
+const isMainModule =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMainModule) server.listen(port, () => {
   console.log(`Portfolio website running at http://localhost:${port}`);
   console.log(
     `[chat] primary provider: groq (${groqModel})` +
@@ -152,7 +158,7 @@ server.listen(port, () => {
   );
 });
 
-async function handleChat(request, response) {
+export async function handleChat(request, response) {
   const ipAddress = getIpAddress(request);
   if (!allowRequest(ipAddress)) {
     sendJson(response, 429, {
@@ -1319,6 +1325,14 @@ function writeJsonLine(response, payload) {
  */
 
 async function readJsonBody(request) {
+  // Vercel's Node runtime pre-parses JSON bodies onto request.body.
+  if (process.env.VERCEL && request.body !== undefined) {
+    const parsed = request.body;
+    if (typeof parsed === 'string') return parsed ? JSON.parse(parsed) : {};
+    if (Buffer.isBuffer(parsed)) return parsed.length ? JSON.parse(parsed.toString('utf8')) : {};
+    return parsed || {};
+  }
+
   let raw = '';
   for await (const chunk of request) {
     raw += chunk;
